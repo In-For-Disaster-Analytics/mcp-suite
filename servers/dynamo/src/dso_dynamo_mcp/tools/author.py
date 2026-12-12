@@ -1,13 +1,15 @@
 """
 Author / register tools — create SVOs, models, ETL pieces and data objects.
 
-Tools registered here (7)
+Tools registered here (8)
 -------------------------
   create_standard_variable  catalog  POST /standardvariables
   create_model              catalog  composite: Model -> SoftwareVersion -> DatasetSpecifications
                                      -> ModelConfiguration (+FK/junction PUTs)
   create_etl_piece          catalog  same composite, for an ETL piece (a ModelConfiguration bound to a Tapis app)
   create_etl_function_piece hasura   insert_modelcatalog_etl_process_one (Python source, no Tapis app)
+  create_etl_app_piece      hasura   insert_modelcatalog_etl_process_one (runtime_kind tapis_app: a Tapis app
+                                     a flow can run, with its file inputs, app arguments and archived outputs)
   delete_etl_function_piece hasura   delete_modelcatalog_etl_process_by_pk (the caller's own piece only)
   register_data_object      EM forward  POST /v1/adapter/data-objects
   test_etl_piece            EM forward  POST /v1/adapter/transform-specs/{id}/test
@@ -104,6 +106,8 @@ def _check_source(python_source: str, entrypoint: str | None) -> tuple[list[str]
 
 
 # Same glob alphabet the registration script enforces for archived output files.
+APP_ARG_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")  # svo-adapter tapis._APP_ARG_NAME
+VISIBILITIES = ("private", "shared", "public")
 ARCHIVED_FILE_RE = re.compile(r"^[A-Za-z0-9._\-*?\[\]{}:]{1,255}$")
 
 
@@ -606,6 +610,196 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
                 "visibility": created.get("visibility"), "warnings": warnings,
                 "next": "The adapter picks the piece up on its next catalog sync; then find it "
                         "with list_etl_pieces and try it with test_etl_piece."}
+
+    # ------------------------------------------------------ Tapis app ETL piece
+    @mcp.tool()
+    def create_etl_app_piece(
+        label: str,
+        description: str,
+        tapis_app_id: str,
+        tapis_app_version: str,
+        inputs: list[dict[str, Any]],
+        outputs: list[dict[str, Any]],
+        app_args: dict[str, str] | None = None,
+        parameters: dict[str, Any] | None = None,
+        env_from_args: dict[str, str] | None = None,
+        stage: str | None = None,
+        max_minutes_arg: str | None = None,
+        container_image: str | None = None,
+        source_code_url: str | None = None,
+        version: str = "1.0.0",
+        visibility: str = "private",
+        process_id: str | None = None,
+        dry_run: bool = True,
+        confirm: bool = False,
+        tapis_token: str | None = None,
+    ) -> Any:
+        """Register a Tapis app as an ETL piece a flow can run (catalog runtime_kind "tapis_app").
+
+        In a flow the adapter runs such a piece as a task that submits the app's job, waits for it
+        and hands on each output from the job's archive, so a later step can read it. The piece is
+        owned by the caller (Hasura sets the owner from the token) and runs with the runner's
+        token: it is trusted for its owner, and for anyone else only after a catalog administrator
+        approves its app (adapter PUT /transform-specs/{id}/app-approval). The Tapis app must
+        already be registered; this does not register it. Signed-in users can create these without
+        an administrator, unlike a model configuration's tapis_app_id.
+
+        inputs:  [{standard_variable_uri, format?, unit?, ..., app_input, target_path?}], at least
+                 one. app_input is the name of the app's fileInput this input feeds; every input
+                 is handed to the job, so leave out the app's optional file inputs a flow never
+                 supplies.
+        outputs: [{standard_variable_uri, format?, unit?, ..., archived_file | archived_directory}],
+                 at least one: the file, or folder, in the job's archive that is this output.
+        app_args: {app argument name: run argument}: the app's appArgs, by the app's own names,
+                 filled from run arguments. Every run argument must be declared in parameters.
+        parameters: JSON Schema of the piece's run arguments: {"properties": {name: {"type",
+                 "description", "default"?}}, "required": [...]}.
+        env_from_args: {ENV_NAME: run argument} for the job's environment (same rules as
+                 create_etl_function_piece); stage: the STAGE variable (defaults to the label).
+        max_minutes_arg: a declared run argument that sets the job's maxMinutes.
+        process_id: defaults to https://w3id.org/okn/i/mint/etl/<slug of label>. An existing id is
+                 reported as `exists` and nothing is changed; there is no update.
+        """
+        errors: list[str] = []
+        warnings: list[str] = []
+        if not label.strip():
+            errors.append("label is required")
+        if not tapis_app_id or not tapis_app_version:
+            errors.append("tapis_app_id and tapis_app_version are required: a piece that pins no "
+                          "version cannot be approved, and Tapis would pick ${LATEST} at run time")
+        if visibility not in VISIBILITIES:
+            errors.append(f"visibility must be one of {', '.join(VISIBILITIES)}")
+        contracts: list[dict[str, Any]] = []
+        file_inputs: list[dict[str, Any]] = []
+        for role, items in (("input", inputs), ("output", outputs)):
+            if not items:
+                errors.append(f"at least one {role} is required")
+            for position, item in enumerate(items or []):
+                item = item or {}
+                where = f"{role}s[{position}]"
+                if not item.get("standard_variable_uri"):
+                    errors.append(f"{where}: standard_variable_uri is required")
+                    continue
+                contract = {"role": role, "position": position,
+                            **{k: item[k] for k in CONTRACT_FIELDS if item.get(k) is not None}}
+                if role == "input":
+                    if not item.get("app_input"):
+                        errors.append(f"{where}: app_input (the app's fileInput name) is required")
+                        continue
+                    entry = {"name": str(item["app_input"]), "from_input": position}
+                    if item.get("target_path"):
+                        entry["target_path"] = str(item["target_path"])
+                    file_inputs.append(entry)
+                else:
+                    found = [k for k in ("archived_file", "archived_directory") if item.get(k)]
+                    if len(found) != 1:
+                        errors.append(f"{where}: give exactly one of archived_file or archived_directory")
+                        continue
+                    if not ARCHIVED_FILE_RE.match(str(item[found[0]])):
+                        errors.append(f"{where}: {found[0]} has characters outside the allowed alphabet")
+                        continue
+                    contract["schema_requirement_json"] = {found[0]: str(item[found[0]])}
+                contracts.append(contract)
+        names = [f["name"] for f in file_inputs]
+        if len(names) != len(set(names)):
+            errors.append("two inputs feed the same app fileInput")
+        properties = (parameters or {}).get("properties") or {}
+        if parameters is not None and (
+                not isinstance(properties, dict)
+                or not all(isinstance(v, dict) for v in properties.values())):
+            errors.append("parameters.properties must map each argument name to a schema object")
+            properties = {}
+        refused = sorted(set(properties) & (REFUSED_ARGS | ALWAYS_BINDABLE))
+        if refused:
+            errors.append(f"parameters may not declare: {', '.join(refused)}")
+        for name, arg in (app_args or {}).items():
+            if not APP_ARG_NAME_RE.match(str(name)):
+                errors.append(f"app_args: {name!r} is not a valid app argument name")
+            if arg in REFUSED_ARGS or arg in ALWAYS_BINDABLE:
+                errors.append(f"app_args: {name} may not be filled from {arg}")
+        refused = sorted(set((env_from_args or {}).values()) & REFUSED_ARGS)
+        if refused:
+            errors.append(f"env_from_args may not bind: {', '.join(refused)}")
+        bound = set((app_args or {}).values()) | set((env_from_args or {}).values())
+        if max_minutes_arg:
+            bound.add(max_minutes_arg)
+        undeclared = sorted(bound - set(properties) - ALWAYS_BINDABLE - REFUSED_ARGS)
+        if undeclared:
+            errors.append("app_args, env_from_args or max_minutes_arg use run arguments the piece "
+                          "does not declare in parameters: " + ", ".join(undeclared))
+        missing = sorted(set((parameters or {}).get("required") or []) - set(properties))
+        if missing:
+            errors.append(f"parameters.required names undeclared arguments: {', '.join(missing)}")
+        if not errors:
+            for uri in sorted({c["standard_variable_uri"] for c in contracts}):
+                try:
+                    client.get("api", f"/standardvariables/{enc(uri)}", token=tapis_token)
+                except DynamoAPIError as exc:
+                    if exc.status == 404:
+                        errors.append(f"standard variable not found in the catalog: {uri}")
+                    else:
+                        return backend_error(exc)
+        if errors:
+            return {"error": "validation_failed", "valid": False, "errors": errors, "warnings": warnings}
+
+        pid = process_id or f"{ETL_ID_PREFIX}{cat.slugify(label)}"
+        schema: dict[str, Any] = {"type": "object", "properties": properties,
+                                  "required": list((parameters or {}).get("required") or [])}
+        tapis_hints = {k: v for k, v in (("app_args", app_args), ("max_minutes_arg", max_minutes_arg)) if v}
+        if tapis_hints:
+            schema["tapis"] = tapis_hints
+        # Same layout as svo-adapter scripts/register_existing_etl_pieces.to_object, which the
+        # adapter's catalog sync (mint_sync.etl_process_to_spec_row) reads back.
+        runtime_json: dict[str, Any] = {
+            "tapis_app_id": tapis_app_id, "tapis_app_version": tapis_app_version,
+            "adapter_method": "tapis_job", "stage": stage or label,
+            "file_inputs": file_inputs, "parameters_schema_json": schema,
+        }
+        for key, value in (("env_from_args", env_from_args), ("container_image", container_image),
+                           ("source_code_url", source_code_url)):
+            if value:
+                runtime_json[key] = value
+        variables = {"object": {
+            "id": pid, "label": label, "description": description, "version": version,
+            "visibility": visibility, "runtime_kind": "tapis_app", "runtime_json": runtime_json,
+            "contracts": {"data": contracts},
+        }}
+        try:
+            existing = (client.graphql(GET_ETL_PROCESS, {"id": pid}, token=tapis_token) or {}).get(
+                "modelcatalog_etl_process_by_pk")
+        except DynamoAPIError as exc:
+            return backend_error(exc)
+        if existing:
+            return {"ok": True, "status": "exists", "process_id": pid, "existing": existing,
+                    "note": "A process with this id already exists; nothing was changed."}
+        if dry_run:
+            return {"dry_run": True, "valid": True, "warnings": warnings, "process_id": pid,
+                    "would_request": "POST /v1/graphql (insert_modelcatalog_etl_process_one)",
+                    "variables": variables,
+                    "live_writes_enabled": settings.enable_catalog_writes,
+                    "note": "Nothing sent. dry_run=false + confirm=true (and the server catalog-write "
+                            "flag) to create."}
+        blocked = write_gate(settings, "create_etl_app_piece",
+                             client.effective_token(tapis_token), confirm=confirm, catalog=True)
+        if blocked:
+            return blocked
+        try:
+            data = client.graphql(CREATE_ETL_PROCESS, variables, token=tapis_token)
+        except DynamoAPIError as exc:
+            if cat._already_exists(exc):
+                audit.log_write("create_etl_app_piece", {"process_id": pid}, "hasura", "exists", pid)
+                return {"ok": True, "status": "exists", "process_id": pid,
+                        "note": "A process with this id already exists; nothing was changed."}
+            audit.log_write("create_etl_app_piece", {"process_id": pid}, "hasura", "error", pid)
+            return backend_error(exc)
+        created = (data or {}).get("insert_modelcatalog_etl_process_one") or {}
+        audit.log_write("create_etl_app_piece", {"process_id": pid}, "hasura", "ok", pid)
+        return {"ok": True, "status": "created", "process_id": created.get("id") or pid,
+                "owner_username": created.get("owner_username"),
+                "visibility": created.get("visibility"), "warnings": warnings,
+                "next": "The adapter picks the piece up on its next catalog sync; then check a flow "
+                        "with check_etl_flow. It runs for its owner; for anyone else a catalog "
+                        "administrator must approve its app."}
 
     # ------------------------------------------- delete function ETL piece
     @mcp.tool()
