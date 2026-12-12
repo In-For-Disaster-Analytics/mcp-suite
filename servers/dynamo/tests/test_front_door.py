@@ -83,7 +83,7 @@ def test_poll_is_the_only_adapter_call_when_reading_an_adapter_run(rsps):
 ALLOWED = [
     r"/standard-variables", r"/reachable/\S+", r"/plans/discover", r"/plans/discover-sources",
     r"/datasets/find", r"/data-objects", r"/transform-specs", r"/readiness/check",
-    r"/plans/model-run", r"/flows/check", r"/plans/flow", r"/transform-specs/\S+/test",
+    r"/plans/model-run", r"/flows/check", r"/flows/propose", r"/plans/flow", r"/transform-specs/\S+/test",
     r"/runs", r"/runs/\S+/poll", r"/runs/\S+/provenance", r"/workflows/generate",
 ]
 
@@ -115,7 +115,7 @@ def test_the_client_has_no_adapter_host_and_reaches_it_only_through_the_em():
 
 def test_every_adapter_path_a_tool_calls_is_on_the_ems_allowlist():
     calls = source_calls()
-    # 17 forwarded routes, but GET and POST /data-objects share a path.
+    # 18 forwarded routes, but GET and POST /data-objects share a path.
     for pattern in ALLOWED:
         assert any(re.fullmatch(pattern, call) for call in calls), pattern
     for call in calls:

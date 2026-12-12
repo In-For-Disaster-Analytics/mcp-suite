@@ -13,7 +13,7 @@ Design spec: [`../../docs/design/2026-11-18-dynamo-mcp-server.md`](../../docs/de
 | model-catalog-api | `DYNAMO_API_URL` (+ `DYNAMO_API_PREFIX=/v2.0.0`) | `https://mintdevapi.pods.portals.tapis.io` | models, configurations, setups, SVOs, dataset specs |
 | mint-ensemble-manager | `DYNAMO_EM_URL` (+ `DYNAMO_EM_PREFIX=/v1`) | `https://mintdevensemble.pods.portals.tapis.io` | **model-bridge runs** (`/v1/plans`), adapter ETL plans, submit, run status and cancel |
 | semantic-search | `DYNAMO_SEMANTIC_URL` | `https://mintdevsemanticsearch.pods.portals.tapis.io` | `search_models`, `search_standard_variables` |
-| Hasura GraphQL | `DYNAMO_HASURA_URL` | `https://mintdevgraphql.pods.portals.tapis.io` | `create_etl_function_piece` and `delete_etl_function_piece` (the catalog REST API has no route for ETL processes) |
+| Hasura GraphQL | `DYNAMO_HASURA_URL` | `https://mintdevgraphql.pods.portals.tapis.io` | `create_etl_function_piece`, `create_etl_app_piece` and `delete_etl_function_piece` (the catalog REST API has no route for ETL processes) |
 
 Other settings: `DYNAMO_TAPIS_TOKEN` (fallback JWT), `DYNAMO_ENABLE_CATALOG_WRITES` (default off),
 `DYNAMO_HTTP_TIMEOUT` (60 s), `DYNAMO_MAX_RESPONSE_CHARS` (200000). A `.env` in this directory is read.
@@ -45,8 +45,8 @@ never sent a token. Tapis JWTs expire in hours.
 |---|---|---|
 | **Search / discover** (read-only) | `search_models`, `search_standard_variables`, `list_models`, `get_model_configuration`, `list_standard_variables`, `find_reachable_variables`, `find_targets_for_source`, `find_sources_for_target`, `find_datasets`, `list_data_objects`, `list_etl_pieces` | semantic-search, catalog, EM forward |
 | **Configure** | `check_readiness`¹, `plan_model_run` (preview), `create_adapter_plan`², `create_configuration_setup`³, `update_setup_parameters`³ | EM forward, catalog |
-| **Author / register** | `create_standard_variable`³, `create_model`³ (composite), `create_etl_piece`³, `create_etl_function_piece`³, `delete_etl_function_piece`³, `register_data_object`³, `test_etl_piece` | catalog, Hasura, EM forward |
-| **Flows** | `list_etl_flows`, `check_etl_flow`, `create_etl_flow`³, `delete_etl_flow`³, `create_flow_plan`² | Hasura, EM forward, catalog |
+| **Author / register** | `create_standard_variable`³, `create_model`³ (composite), `create_etl_piece`³, `create_etl_function_piece`³, `create_etl_app_piece`³, `delete_etl_function_piece`³, `register_data_object`³, `test_etl_piece` | catalog, Hasura, EM forward |
+| **Flows** | `list_etl_flows`, `propose_for_flow`, `check_etl_flow`, `create_etl_flow`³, `delete_etl_flow`³, `create_flow_plan`² | Hasura, EM forward, catalog |
 | **Run — model bridge** | `list_publishers`, `create_run_plan`², `get_plan`, `submit_run_plan`², `create_scenario`² | Ensemble Manager |
 | **Run — adapter ETL-only** | `generate_workflow`², `submit_etl_workflow`² | EM forward (generate), EM (submit) |
 | **Monitor** | `list_runs`, `get_run_status`, `get_run_provenance`, `cancel_run`² | EM (+ EM forward for polls, provenance and adapter run lists) |
@@ -78,7 +78,7 @@ allowlist (every operator route, the service-only routes) is refused with 404.
 | `list_data_objects`, `register_data_object` | `GET`/`POST /data-objects` |
 | `list_etl_pieces`, `test_etl_piece` | `GET /transform-specs`, `POST /transform-specs/{id}/test` |
 | `check_readiness`, `plan_model_run` | `POST /readiness/check`, `/plans/model-run` |
-| `check_etl_flow`, `create_flow_plan` | `POST /flows/check`, `POST /plans/flow` |
+| `propose_for_flow`, `check_etl_flow`, `create_flow_plan` | `POST /flows/propose`, `POST /flows/check`, `POST /plans/flow` |
 | `generate_workflow` | `POST /workflows/generate` |
 | `list_runs(source="adapter")` | `GET /runs` |
 | `get_run_status(poll=true)` (the poll only) | `POST /runs/{id}/poll` |
@@ -101,6 +101,12 @@ and `PIECE_DOES_NOT_FIT` with the position of the first step that does not fit.
 
 A flow is a model configuration that runs a graph of ETL pieces. It holds no code and grants nothing:
 every piece is still checked for whoever plans and runs it.
+
+To build a flow from a goal rather than by hand, start with `propose_for_flow`, which is read-only:
+`want` a target standard variable returns the pieces that produce it and what each of their inputs
+still needs; ask `want` again for each unmet input to work back to data, and `feed` / `take` about the
+flow as it grows. Unmet inputs list providers: models with a fitting output and datasets the caller
+may use. Then check it:
 
 1. **Learn the pieces.** `check_etl_flow` with one step and no wires returns that piece's input and
    output positions, the settings a flow may give it, and the values it returns.
@@ -154,6 +160,19 @@ Prefer `tapis_function` unless the piece needs HPC resources.
 
 * `create_etl_piece` authors **`tapis_job` pieces only** and rejects a piece without `tapis_app_id`.
   The Tapis app itself must already be registered; this server has no tool for that.
+* `create_etl_app_piece` registers a **Tapis app as a flow step**: a catalog ETL process with
+  `runtime_kind: tapis_app`, inserted through Hasura with the caller's token. Signed-in users can create
+  one; a model configuration's `tapis_app_id`, which `create_etl_piece` sets, can only be set by a catalog
+  administrator.
+  * In a flow the adapter runs it as a task that submits the app's job, waits, and hands on each output
+    from the job's archive, by the `archived_file` or `archived_directory` its output names.
+  * Each input names the app `fileInput` it feeds (`app_input`). Every input is handed to the job, so
+    leave out optional app inputs a flow never supplies. `app_args` maps the app's own argument names to
+    run arguments, which must be declared in `parameters`; `max_minutes_arg` can set the job's limit.
+  * The app and its version must be given; the Tapis app must already exist. The piece is created
+    **private** and runs for its owner; for anyone else a catalog administrator approves its app in the
+    adapter. The default id is `https://w3id.org/okn/i/mint/etl/<slug of label>`; an existing id is
+    reported and nothing is changed.
 * `create_etl_function_piece` authors a **`tapis_function` piece from Python source**. It inserts a
   catalog ETL process through Hasura with the caller's token.
   * The piece is created **private**; Hasura sets its owner from the token. Only its owner can run it.
