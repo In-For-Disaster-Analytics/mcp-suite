@@ -8,6 +8,7 @@ still checked for whoever plans and runs it.
 
   list_etl_flows     hasura              modelcatalog_configuration with a flow (as the caller)
   check_etl_flow     EM forward          POST /v1/adapter/flows/check  (read-only)
+  propose_for_flow   EM forward          POST /v1/adapter/flows/propose  (read-only)
   create_etl_flow    model-catalog-api   POST /flows                 (catalog write)
   delete_etl_flow    hasura              delete the flow's configuration (catalog write)
   create_flow_plan   EM forward          POST /v1/adapter/plans/flow   (write)
@@ -152,6 +153,81 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
         }
         return run(lambda: bound(
             client.post("adapter", "/flows/check", token=tapis_token, json_body=body), settings, tapis_token))
+
+    @mcp.tool()
+    def propose_for_flow(
+        want: dict[str, Any] | None = None,
+        feed: dict[str, Any] | None = None,
+        take: dict[str, Any] | None = None,
+        steps: list[dict[str, Any]] | None = None,
+        inputs: list[dict[str, Any]] | None = None,
+        outputs: list[dict[str, Any]] | None = None,
+        max_chain: int = 3,
+        max_results: int = 20,
+        tapis_token: str | None = None,
+    ) -> Any:
+        """Ask what fits, to build a flow from a goal. Read-only: nothing is stored or ranked.
+
+        Ask exactly one question:
+          want: {"standard_variable_uri", "format"?, "unit"?}  which pieces produce this result,
+                and, for each, what every one of its inputs still needs. Start here from a
+                problem's target variable, then ask again for each unmet input to work back to
+                data.
+          feed: {"step": n, "input": k}  what can feed input k of step n of the flow so far:
+                its flow inputs and earlier outputs that fit, else the shortest chains of
+                converter pieces.
+          take: {"step": n, "output": j}  which pieces can take output j of step n.
+        steps, inputs, outputs: the flow as far as it is built, in the shapes check_etl_flow
+                takes (needed for feed and take; leave out for want).
+
+        An unmet input also lists providers: models that declare a fitting output and datasets
+        the caller may use whose contract fits. Every proposal passes the fit rule
+        check_etl_flow applies; only pieces the caller may see are used, each with its approval
+        state. `cut` says when the search bound stopped it. Needs a Tapis token. Through the
+        EM's adapter forward.
+        """
+        asked = [(name, value) for name, value in (("want", want), ("feed", feed), ("take", take))
+                 if value is not None]
+        errors: list[str] = []
+        if len(asked) != 1:
+            errors.append("ask exactly one of want, feed or take")
+        purpose: dict[str, Any] = {}
+        if len(asked) == 1:
+            name, value = asked[0]
+            if not isinstance(value, dict):
+                errors.append(f"{name} must be an object")
+            elif name == "want":
+                if not value.get("standard_variable_uri"):
+                    errors.append("want.standard_variable_uri is required")
+                purpose = {"contract": {k: v for k, v in value.items()
+                                        if k in ("standard_variable_uri", "format", "unit") and v is not None}}
+            else:
+                other = "input" if name == "feed" else "output"
+                if type(value.get("step")) is not int or type(value.get(other)) is not int:
+                    errors.append(f"{name} needs whole numbers step and {other}")
+                if not steps:
+                    errors.append(f"{name} asks about a step: give the flow's steps")
+                purpose = {"step": value.get("step"), other: value.get(other)}
+        if steps:
+            errors += _step_errors(steps)
+        if not (1 <= max_chain <= 3) or not (1 <= max_results <= 20):
+            errors.append("max_chain must be 1 to 3 and max_results 1 to 20 (the adapter's own limits)")
+        if errors:
+            return {"error": "validation_failed", "valid": False, "errors": errors}
+        body = {
+            "inputs": [{"id": str(item.get("key")),
+                        "contract": {"standard_variable_uri": item.get("standard_variable"),
+                                     "format": item.get("format")}}
+                       for item in inputs or [] if isinstance(item, dict)],
+            "steps": [{"position": step["position"], "etl_process_id": step["etl_process_id"],
+                       "settings": step.get("settings") or {}, "wires": step.get("wires") or []}
+                      for step in steps or []],
+            "outputs": [{key: value for key, value in item.items() if key in ("step", "output", "value", "record")}
+                        for item in outputs or [] if isinstance(item, dict)],
+            "purpose": purpose, "max_chain": max_chain, "max_results": max_results,
+        }
+        return run(lambda: bound(
+            client.post("adapter", "/flows/propose", token=tapis_token, json_body=body), settings, tapis_token))
 
     @mcp.tool()
     def create_etl_flow(

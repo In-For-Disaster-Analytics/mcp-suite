@@ -46,7 +46,7 @@ never sent a token. Tapis JWTs expire in hours.
 | **Search / discover** (read-only) | `search_models`, `search_standard_variables`, `list_models`, `get_model_configuration`, `list_standard_variables`, `find_reachable_variables`, `find_targets_for_source`, `find_sources_for_target`, `find_datasets`, `list_data_objects`, `list_etl_pieces` | semantic-search, catalog, EM forward |
 | **Configure** | `check_readiness`¹, `plan_model_run` (preview), `create_adapter_plan`², `create_configuration_setup`³, `update_setup_parameters`³ | EM forward, catalog |
 | **Author / register** | `create_standard_variable`³, `create_model`³ (composite), `create_etl_piece`³, `create_etl_function_piece`³, `create_etl_app_piece`³, `delete_etl_function_piece`³, `register_data_object`³, `test_etl_piece` | catalog, Hasura, EM forward |
-| **Flows** | `list_etl_flows`, `check_etl_flow`, `create_etl_flow`³, `delete_etl_flow`³, `create_flow_plan`² | Hasura, EM forward, catalog |
+| **Flows** | `list_etl_flows`, `propose_for_flow`, `check_etl_flow`, `create_etl_flow`³, `delete_etl_flow`³, `create_flow_plan`² | Hasura, EM forward, catalog |
 | **Run — model bridge** | `list_publishers`, `create_run_plan`², `get_plan`, `submit_run_plan`², `create_scenario`² | Ensemble Manager |
 | **Run — adapter ETL-only** | `generate_workflow`², `submit_etl_workflow`² | EM forward (generate), EM (submit) |
 | **Monitor** | `list_runs`, `get_run_status`, `get_run_provenance`, `cancel_run`² | EM (+ EM forward for polls, provenance and adapter run lists) |
@@ -78,7 +78,7 @@ allowlist (every operator route, the service-only routes) is refused with 404.
 | `list_data_objects`, `register_data_object` | `GET`/`POST /data-objects` |
 | `list_etl_pieces`, `test_etl_piece` | `GET /transform-specs`, `POST /transform-specs/{id}/test` |
 | `check_readiness`, `plan_model_run` | `POST /readiness/check`, `/plans/model-run` |
-| `check_etl_flow`, `create_flow_plan` | `POST /flows/check`, `POST /plans/flow` |
+| `propose_for_flow`, `check_etl_flow`, `create_flow_plan` | `POST /flows/propose`, `POST /flows/check`, `POST /plans/flow` |
 | `generate_workflow` | `POST /workflows/generate` |
 | `list_runs(source="adapter")` | `GET /runs` |
 | `get_run_status(poll=true)` (the poll only) | `POST /runs/{id}/poll` |
@@ -101,6 +101,12 @@ and `PIECE_DOES_NOT_FIT` with the position of the first step that does not fit.
 
 A flow is a model configuration that runs a graph of ETL pieces. It holds no code and grants nothing:
 every piece is still checked for whoever plans and runs it.
+
+To build a flow from a goal rather than by hand, start with `propose_for_flow`, which is read-only:
+`want` a target standard variable returns the pieces that produce it and what each of their inputs
+still needs; ask `want` again for each unmet input to work back to data, and `feed` / `take` about the
+flow as it grows. Unmet inputs list providers: models with a fitting output and datasets the caller
+may use. Then check it:
 
 1. **Learn the pieces.** `check_etl_flow` with one step and no wires returns that piece's input and
    output positions, the settings a flow may give it, and the values it returns.
