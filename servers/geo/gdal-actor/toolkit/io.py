@@ -264,7 +264,15 @@ class HttpTransport:
         self._count(total)
         return total
 
+    @staticmethod
+    def _whole_files_only(uri: str) -> bool:
+        """Tapis Files serves whole files: a Range header gets HTTP 500 and startByte/count are ignored
+        (checked against ls6, 2026-12-14). Such inputs are downloaded instead of read in ranges."""
+        return urlparse(uri).scheme == "tapis"
+
     def fetch_range(self, uri: str, start: int, end: int) -> bytes:
+        if self._whole_files_only(uri):
+            raise RangeUnsupported()
         resp = self._open(uri, {"Range": f"bytes={start}-{end - 1}"})
         try:
             if getattr(resp, "status", resp.getcode()) != 206:
@@ -278,6 +286,8 @@ class HttpTransport:
         return data
 
     def open_ranged(self, uri: str) -> RangeFile:
+        if self._whole_files_only(uri):
+            raise RangeUnsupported()
         resp = self._open(uri, {"Range": f"bytes=-{_RANGE_BLOCK}"})
         try:
             if getattr(resp, "status", resp.getcode()) != 206:
