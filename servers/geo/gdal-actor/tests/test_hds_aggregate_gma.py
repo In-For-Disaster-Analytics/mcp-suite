@@ -23,16 +23,19 @@ def test_validate_boundary_uri_blocks_unsupported_schemes():
 
 
 def test_validate_boundary_uri_honors_allowed_boundary_hosts(monkeypatch):
+    # The setting replaces the default host list; it does not add to it.
     monkeypatch.setenv("ALLOWED_BOUNDARY_HOSTS", "*.arcgis.com,example.org")
 
     assert validate_boundary_uri("https://services.arcgis.com/demo/layer")
-    assert validate_boundary_uri("https://services.twdb.texas.gov/arcgis/rest/services/Base/GroundWaterConservationDistricts/MapServer/0/query?f=geojson")
-    try:
-        validate_boundary_uri("https://not-allowed.test/boundary.geojson")
-    except ValueError as exc:
-        assert "not permitted" in str(exc)
-    else:
-        raise AssertionError("expected ValueError")
+    assert validate_boundary_uri("https://example.org/boundary.geojson")
+    for refused in ("https://not-allowed.test/boundary.geojson",
+                    "https://services.twdb.texas.gov/arcgis/rest/services/Base/GroundWaterConservationDistricts/MapServer/0/query?f=geojson"):
+        try:
+            validate_boundary_uri(refused)
+        except ValueError as exc:
+            assert "not permitted" in str(exc)
+        else:
+            raise AssertionError(f"expected ValueError for {refused}")
 
 
 def test_load_boundary_geojson_accepts_inline_boundary():
