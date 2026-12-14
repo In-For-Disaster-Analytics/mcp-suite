@@ -180,8 +180,10 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
         steps, inputs, outputs: the flow as far as it is built, in the shapes check_etl_flow
                 takes (needed for feed and take; leave out for want).
 
-        An unmet input also lists providers: models that declare a fitting output and datasets
-        the caller may use whose contract fits. Every proposal passes the fit rule
+        An unmet input also lists providers: models that declare a fitting output, datasets
+        the caller may use whose contract fits as stored, and dataset_chains: datasets that
+        fit once converted, each with the converter pieces to run first (put the dataset in
+        the flow as an input, then those pieces, then the step). Every proposal passes the fit rule
         check_etl_flow applies; only pieces the caller may see are used, each with its approval
         state. `cut` says when the search bound stopped it. Needs a Tapis token. Through the
         EM's adapter forward.

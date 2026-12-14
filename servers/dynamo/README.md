@@ -105,8 +105,9 @@ every piece is still checked for whoever plans and runs it.
 To build a flow from a goal rather than by hand, start with `propose_for_flow`, which is read-only:
 `want` a target standard variable returns the pieces that produce it and what each of their inputs
 still needs; ask `want` again for each unmet input to work back to data, and `feed` / `take` about the
-flow as it grows. Unmet inputs list providers: models with a fitting output and datasets the caller
-may use. Then check it:
+flow as it grows. Unmet inputs list providers: models with a fitting output, datasets the caller
+may use that fit as stored, and `dataset_chains`, datasets that fit once converted, each with the
+converter pieces to run first. Then check it:
 
 1. **Learn the pieces.** `check_etl_flow` with one step and no wires returns that piece's input and
    output positions, the settings a flow may give it, and the values it returns.
