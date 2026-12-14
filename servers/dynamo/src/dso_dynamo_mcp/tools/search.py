@@ -20,11 +20,20 @@ Tools registered here (11)
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 from ..client import DynamoClient, enc
 from ..config import Settings
 from ._common import bound, run
+
+
+def _short_name(name: str) -> str:
+    """A standard variable's short name: the last part of an address, or the name as given."""
+    text = str(name).strip()
+    if "://" in text:
+        text = re.split(r"[/#]", text.rstrip("/#"))[-1]
+    return text
 
 
 def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
@@ -160,8 +169,13 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
         limit: int = 100,
         tapis_token: str | None = None,
     ) -> Any:
-        """Find catalog datasets (grouped by CKAN package) carrying the given SVO variable names."""
-        body: dict[str, Any] = {"standard_variable_names__in": standard_variable_names,
+        """Find catalog datasets (grouped by CKAN package) carrying the given SVO variable names.
+
+        A name may be given as the short name (``census_block__boundary``) or as the full address
+        the other tools return (``https://w3id.org/okn/i/mint/census_block__boundary``): the
+        catalog matches short names, so an address is reduced to its last part.
+        """
+        body: dict[str, Any] = {"standard_variable_names__in": [_short_name(name) for name in standard_variable_names],
                                 "limit": limit}
         if start_time_gte:
             body["start_time__gte"] = start_time_gte
