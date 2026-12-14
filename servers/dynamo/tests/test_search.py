@@ -53,6 +53,16 @@ def test_find_datasets_body_shape(tools, rsps):
                     "start_time__gte": "2020-01-01"}
 
 
+def test_find_datasets_reduces_a_variable_address_to_its_short_name(tools, rsps):
+    # The other tools give and take addresses; the catalog matches short names only, so an
+    # address used to find nothing.
+    rsps.post(f"{EM}/adapter/datasets/find", json={"datasets": []})
+    tools["find_datasets"](["https://w3id.org/okn/i/mint/census_block__boundary", "housing_unit__inventory",
+                            "http://example.org/svo#rainfall"])
+    body = json.loads(rsps.calls[0].request.body)
+    assert body["standard_variable_names__in"] == ["census_block__boundary", "housing_unit__inventory", "rainfall"]
+
+
 def test_large_results_are_bounded(rsps):
     from conftest import build_tools, make_settings
     t = build_tools(make_settings(max_response_chars=100))
