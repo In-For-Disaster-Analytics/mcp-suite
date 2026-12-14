@@ -79,8 +79,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
 
+from toolkit.runtime import scrub as _toolkit_scrub
 from validators import (
     ALLOWED_OPERATIONS,
+    TOOLKIT_OPERATIONS,
     validate_attribute_filter,
     validate_boundary_uri,
     validate_clip_geometry,
@@ -112,10 +114,10 @@ _JWT_RE = re.compile(r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*")
 
 
 def _scrub(text: str) -> str:
-    """Remove Bearer tokens and JWTs from *text* before logging/returning."""
+    """Remove tokens (Bearer, JWT, X-Tapis-Token, token=..., registered literals) from *text*."""
     text = _BEARER_RE.sub("Bearer [REDACTED]", text)
     text = _JWT_RE.sub("[REDACTED_JWT]", text)
-    return text
+    return _toolkit_scrub(text)
 
 
 # ---------------------------------------------------------------------------
@@ -1061,6 +1063,73 @@ def _read_message() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Toolkit (schema_version 1) dispatch
+# ---------------------------------------------------------------------------
+
+
+def _register_to_ckan(response: dict[str, Any], ckan_block: dict[str, Any] | None,
+                      output_path: Path | None) -> None:
+    """Register *output_path* to CKAN if a ckan block is present; records the outcome in *response*."""
+    if not (ckan_block and output_path is not None and output_path.exists()):
+        return
+    from register_to_ckan import register as ckan_register
+
+    ckan_url = ckan_block.get("url", "")
+    ckan_token = ckan_block.get("token", "")
+    package_id = ckan_block.get("package_id", "")
+    extra = ckan_block.get("extra") or {}
+
+    if not ckan_url or not ckan_token or not package_id:
+        response["registered"] = {
+            "status": "error",
+            "message": "ckan block missing url, token, or package_id",
+        }
+        return
+    try:
+        reg_result = ckan_register(
+            output_path=str(output_path),
+            ckan_url=ckan_url,
+            token=ckan_token,
+            package_id=package_id,
+            name=output_path.name,
+            extra_metadata=extra,
+        )
+        response["registered"] = {"status": "ok", "resource": reg_result}
+    except Exception as exc:
+        response["registered"] = {
+            "status": "error",
+            "message": _scrub(str(exc)),
+        }
+
+
+def _run_toolkit(msg: dict[str, Any]) -> None:
+    """Run a catalog operation, print the contract JSON as the last stdout line, and exit."""
+    from toolkit import runtime
+
+    runtime.install_excepthook()
+    for key in ("read_token",):
+        runtime.register_secret(msg.get(key) if isinstance(msg.get(key), str) else None)
+    ckan = msg.get("ckan")
+    if isinstance(ckan, dict) and isinstance(ckan.get("token"), str):
+        runtime.register_secret(ckan["token"])
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(runtime.ScrubFilter())
+    try:
+        runtime.apply_memory_limit()
+        from toolkit import runner  # imports geopandas: only after the memory cap is set
+
+        result = runner.run_safely(msg, _output_dir())
+    except runtime.ToolkitError as exc:
+        result = runtime.error_payload(exc.code, exc.message)
+    except Exception as exc:  # noqa: BLE001
+        result = runtime.error_payload("internal", f"{type(exc).__name__}: {exc}")
+    if result.get("status") == "ok" and "output_path" in result and isinstance(ckan, dict):
+        _register_to_ckan(result, ckan, Path(result["output_path"]))
+    print(json.dumps(result), flush=True)
+    sys.exit(0 if result.get("status") == "ok" else 1)
+
+
+# ---------------------------------------------------------------------------
 # Main entrypoint
 # ---------------------------------------------------------------------------
 
@@ -1080,6 +1149,12 @@ def main() -> None:
     except ValueError as exc:
         print(json.dumps({"status": "error", "message": str(exc)}))
         sys.exit(1)
+
+    # --- Toolkit operations (schema_version 1 messages, or any catalog operation name) ---
+    if isinstance(msg, dict) and (
+        msg.get("schema_version") is not None or msg.get("operation") in TOOLKIT_OPERATIONS
+    ):
+        _run_toolkit(msg)
 
     # --- Validate operation first (before any params) ---
     try:
@@ -1334,35 +1409,7 @@ def main() -> None:
     # -----------------------------------------------------------------
     # Optional CKAN registration (gdal+register mode)
     # -----------------------------------------------------------------
-    if ckan_block and output_path is not None and output_path.exists():
-        from register_to_ckan import register as ckan_register, _scrub as _ckan_scrub
-
-        ckan_url = ckan_block.get("url", "")
-        ckan_token = ckan_block.get("token", "")
-        package_id = ckan_block.get("package_id", "")
-        extra = ckan_block.get("extra") or {}
-
-        if not ckan_url or not ckan_token or not package_id:
-            response["registered"] = {
-                "status": "error",
-                "message": "ckan block missing url, token, or package_id",
-            }
-        else:
-            try:
-                reg_result = ckan_register(
-                    output_path=str(output_path),
-                    ckan_url=ckan_url,
-                    token=ckan_token,
-                    package_id=package_id,
-                    name=output_path.name,
-                    extra_metadata=extra,
-                )
-                response["registered"] = {"status": "ok", "resource": reg_result}
-            except Exception as exc:
-                response["registered"] = {
-                    "status": "error",
-                    "message": _scrub(str(exc)),
-                }
+    _register_to_ckan(response, ckan_block, output_path)
 
     print(json.dumps(response))
 

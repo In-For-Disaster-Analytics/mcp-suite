@@ -4,8 +4,13 @@
 # This image already includes:
 #   gdalinfo, gdalwarp, gdal_translate, gdaladdo, python3, python3-pip
 #
-# The actor is stdlib-only (urllib for the CKAN upload), so NO pip install is
-# required — keeps the image minimal and the build offline-safe.
+# Python packages are installed into a venv (see below) at exact pinned versions:
+# flopy/rasterio/numpy/shapely for the raster and groundwater operations, and
+# geopandas/pyogrio/pyproj/pandas/pyarrow/networkx for the geospatial toolkit
+# (toolkit/ package). The network and Tapis code paths themselves are stdlib
+# (urllib) — geopandas/pyarrow never open URLs.
+# TODO (recommended next): install with --require-hashes from a hashed
+# requirements file, pin the base image by digest, and run pip-audit in CI.
 
 FROM ghcr.io/osgeo/gdal:ubuntu-small-3.9.2
 
@@ -29,7 +34,13 @@ RUN pip install --no-cache-dir \
     flopy==3.9.3 \
     rasterio==1.4.3 \
     numpy==2.2.6 \
-    shapely==2.1.0
+    shapely==2.1.0 \
+    geopandas==1.1.1 \
+    pyogrio==0.11.1 \
+    pyproj==3.7.1 \
+    pandas==2.3.1 \
+    pyarrow==21.0.0 \
+    networkx==3.5
 
 # GDAL /vsicurl tuning for CKAN-style download endpoints (redirects, and
 # servers that may not honor HTTP Range). EMPTY_DIR stops GDAL from probing for
@@ -50,6 +61,7 @@ WORKDIR /app
 COPY actor.py          /app/actor.py
 COPY validators.py     /app/validators.py
 COPY register_to_ckan.py /app/register_to_ckan.py
+COPY toolkit/          /app/toolkit/
 
 # Abaco convention: entrypoint reads MSG env var for the operation message.
 # Local testing: pass --message '<json>' or pipe JSON to stdin.

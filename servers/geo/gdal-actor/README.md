@@ -201,6 +201,41 @@ overview bounds, clip geometry type/WGS84/vertex-cap, input URL scheme + SSRF.
 
 ---
 
+## Geospatial toolkit (schema_version 1)
+
+Eight catalog operations (`toolkit/catalog.py`): `cut_to_area`, `filter_by_key`, `reproject_vector`,
+`join_by_location`, `join_by_attribute`, `sum_by_area`, `network_paths`, `expand_counts`. They are valid only in a message with
+`"schema_version": 1`; the 13 operations above are unchanged. Message and result shapes follow
+`docs/design/2026-12-12-geospatial-toolkit.md` ("Message contract").
+
+- **Inputs** (`inputs`: role -> location): `https://` on an allowed host, or `tapis://<allowed system>/<path>`;
+  Parquet/GeoParquet, GeoJSON, GeoPackage, FlatGeobuf (GeoTIFF for the raster role of `sum_by_area`).
+  GeoParquet is read by area using row-group bbox statistics and HTTP range requests.
+- **`expand_counts`** (`toolkit/tables.py`): one row per counted unit. Each source row is one key (e.g. a Census
+  block); each entry in `params.cells` names a count column and the values it sets for `params.fields`
+  (integer, text or null). Rows are ordered by key, then cell; the id is key + `id_separator` + a running number
+  padded to `id_width`. No random draws. Counts must be non-negative integer columns; repeated keys, blanks and
+  floats are refused; the output row cap is checked before expanding. `key_output` renames the key column,
+  `key_prefixes` adds key prefixes (e.g. `bgid` = first 12 characters), `carry_fields` copies source columns.
+- **Output formats**: `parquet` (default), `geojson` (vector results), `csv` (geometry and the bbox column are
+  dropped; text keys stay text).
+- **Output**: with `output` the file is uploaded to the run folder on Tapis Files with the caller's token and
+  `output_location` is returned; without it the file is written to `OUTPUT_DIR` and `output_path` is returned
+  (an optional `ckan` block then registers it, as before).
+- **Guards**: counts (`rows_in`, `rows_read`, `rows_out`), `bounds`, `crs`, `key_types` in every result; zero input
+  rows (unless `params.allow_empty`), a missing CRS, or any exceeded cap is an error. Keys are text or integer
+  columns compared as strings; `params.key_length` (15 for census blocks) rejects ids that lost a leading zero.
+- **Filters** (`params.where`): `field op value`, ops `= != < <= > >= in`, `and`/`or`, parentheses; parsed to a
+  syntax tree and applied as vectorised masks. Never `eval`/`query`.
+- **Environment**: `ALLOWED_HOST` (CKAN host) and `TAPIS_BASE_URL` are both required (fail closed);
+  `TOOLKIT_ALLOWED_SYSTEMS` (default `ls6`); `TOOLKIT_MEMORY_LIMIT_MB` (default 6144, 0 disables; applied with
+  `RLIMIT_AS`, Linux only); caps as `TOOLKIT_<NAME>` (for example `TOOLKIT_MAX_DOWNLOAD_BYTES`,
+  `TOOLKIT_MAX_READ_ROWS`, `TOOLKIT_TIME_LIMIT_S`; names in `toolkit/runtime.py` and the catalog entry).
+- **Token exposure**: the caller's token is in the actor message, readable by the actor owner and Abaco admins.
+  It is never written to outputs or logs; every error text is scrubbed.
+- **Adding an operation**: write the function in `toolkit/vector.py` (or a new module), add a catalog entry, add the
+  name to `TOOLKIT_OPERATIONS` in `validators.py`, add tests, rebuild the image, register the step.
+
 ## Abaco actor wiring (MSG env)
 
 When registered as a Tapis Abaco actor, the actor container receives its
