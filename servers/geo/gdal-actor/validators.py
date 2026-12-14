@@ -17,14 +17,25 @@ Contract (locked by Decision 7 in the design spec):
 
 from __future__ import annotations
 
+import base64
+import json
+import math
 import os
 import re
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
+
+# Toolkit (catalog) operations: only valid in schema_version 1 messages.
+# toolkit/catalog.py must list exactly these (checked by tests).
+TOOLKIT_OPERATIONS: frozenset[str] = frozenset([
+    "cut_to_area", "filter_by_key", "reproject_vector",
+    "join_by_location", "join_by_attribute", "sum_by_area", "network_paths",
+    "expand_counts",
+])
 
 ALLOWED_OPERATIONS: frozenset[str] = frozenset([
     "gdalinfo", "reproject", "cog", "clip", "overviews",
@@ -33,7 +44,7 @@ ALLOWED_OPERATIONS: frozenset[str] = frozenset([
     "extract_budget_gma", "extract_satthk_gma", "hds_to_geotiff",
     "hds_aggregate_gma",
     "rasterize_points", "dis_top_to_geotiff",
-])
+]) | TOOLKIT_OPERATIONS
 
 _COMPRESSION_ENUM: frozenset[str] = frozenset(["deflate", "lzw", "zstd", "none"])
 
@@ -518,3 +529,193 @@ def validate_crs_wkt(wkt: Any) -> str:
             f"(must start with one of {sorted(_CRS_WKT_ROOT_NODES)})"
         )
     return wkt
+
+
+# ===========================================================================
+# Toolkit validators (schema_version 1 messages). Stdlib only.
+# ===========================================================================
+
+STUDY_AREA_MAX_KM2 = 160_000.0
+STUDY_AREA_MAX_POLYGONS = 500
+STUDY_AREA_MAX_VERTICES = 50_000
+_EARTH_RADIUS_KM = 6371.0088
+
+OUTPUT_SYSTEM = "ls6"
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
+_SEGMENT_RE = r"[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,127}"
+_TOOLKIT_FORMATS = ("parquet", "geojson", "csv")
+
+
+def reject_traversal(text: str, what: str) -> None:
+    """Refuse '..', backslashes and control chars, also after repeated percent-decoding."""
+    current = text
+    for _ in range(4):
+        if ".." in current or "\\" in current or any(ord(c) < 32 for c in current):
+            raise ValueError(f"{what} must not contain '..', backslashes or control characters")
+        decoded = unquote(current)
+        if decoded == current:
+            return
+        current = decoded
+    raise ValueError(f"{what} is over-encoded")
+
+
+def _num(value: Any, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{what} must be a finite number")
+    return float(value)
+
+
+def _check_lonlat(pt: Any) -> tuple[float, float]:
+    if not isinstance(pt, (list, tuple)) or len(pt) not in (2, 3):
+        raise ValueError("study_area coordinate must be [lon, lat]")
+    lon, lat = _num(pt[0], "study_area longitude"), _num(pt[1], "study_area latitude")
+    if not (_WGS84_LON_MIN <= lon <= _WGS84_LON_MAX and _WGS84_LAT_MIN <= lat <= _WGS84_LAT_MAX):
+        raise ValueError("study_area coordinates must be within EPSG:4326 bounds")
+    return lon, lat
+
+
+def _ring_area_km2(ring: list[tuple[float, float]]) -> float:
+    total = 0.0
+    for (lon1, lat1), (lon2, lat2) in zip(ring, ring[1:]):
+        total += math.radians(lon2 - lon1) * (2 + math.sin(math.radians(lat1)) + math.sin(math.radians(lat2)))
+    return abs(total) * _EARTH_RADIUS_KM**2 / 2
+
+
+def validate_study_area(area: Any) -> dict[str, Any]:
+    """Validate a study area (EPSG:4326 bbox or GeoJSON polygon) against input_plan-style limits.
+
+    Limits: 160,000 km2, 500 polygons, 50,000 vertices. Returns a normalised dict.
+    """
+    if not isinstance(area, dict):
+        raise ValueError("study_area must be an object")
+    kind = area.get("kind")
+    if kind == "bbox":
+        bbox = area.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            raise ValueError("study_area.bbox must be [xmin, ymin, xmax, ymax]")
+        xmin, ymin = _check_lonlat([bbox[0], bbox[1]])
+        xmax, ymax = _check_lonlat([bbox[2], bbox[3]])
+        if not (xmin < xmax and ymin < ymax):
+            raise ValueError("study_area.bbox must have xmin < xmax and ymin < ymax")
+        km2 = _EARTH_RADIUS_KM**2 * math.radians(xmax - xmin) * abs(
+            math.sin(math.radians(ymax)) - math.sin(math.radians(ymin)))
+        if km2 > STUDY_AREA_MAX_KM2:
+            raise ValueError(f"study_area is {km2:.0f} km2; maximum is {STUDY_AREA_MAX_KM2:.0f}")
+        return {"kind": "bbox", "bbox": [xmin, ymin, xmax, ymax]}
+    if kind == "geojson":
+        geom = area.get("geometry")
+        if not isinstance(geom, dict) or geom.get("type") not in ("Polygon", "MultiPolygon"):
+            raise ValueError("study_area.geometry must be a Polygon or MultiPolygon")
+        coords = geom.get("coordinates")
+        if not isinstance(coords, list) or not coords:
+            raise ValueError("study_area.geometry.coordinates must be a non-empty list")
+        polygons = [coords] if geom["type"] == "Polygon" else coords
+        if len(polygons) > STUDY_AREA_MAX_POLYGONS:
+            raise ValueError(f"study_area has {len(polygons)} polygons; maximum is {STUDY_AREA_MAX_POLYGONS}")
+        vertices = 0
+        km2 = 0.0
+        for poly in polygons:
+            if not isinstance(poly, list) or not poly:
+                raise ValueError("study_area polygon must have at least one ring")
+            ring_areas = []
+            for ring in poly:
+                if not isinstance(ring, list) or len(ring) < 4:
+                    raise ValueError("study_area ring needs at least 4 positions")
+                vertices += len(ring)
+                if vertices > STUDY_AREA_MAX_VERTICES:
+                    raise ValueError(f"study_area has more than {STUDY_AREA_MAX_VERTICES} vertices")
+                pts = [_check_lonlat(p) for p in ring]
+                if pts[0] != pts[-1]:
+                    raise ValueError("study_area ring must be closed")
+                ring_areas.append(_ring_area_km2(pts))
+            km2 += max(ring_areas[0] - sum(ring_areas[1:]), 0.0)
+        if km2 > STUDY_AREA_MAX_KM2:
+            raise ValueError(f"study_area is {km2:.0f} km2; maximum is {STUDY_AREA_MAX_KM2:.0f}")
+        return {"kind": "geojson", "geometry": geom}
+    raise ValueError("study_area.kind must be 'bbox' or 'geojson'")
+
+
+def toolkit_allowed_hosts() -> frozenset[str]:
+    """CKAN host (ALLOWED_HOST) + Tapis host (TAPIS_BASE_URL). Fail closed if either is unset."""
+    ckan = os.environ.get("ALLOWED_HOST", "").strip().split(":")[0].lower()
+    tapis = (urlparse(os.environ.get("TAPIS_BASE_URL", "").strip()).hostname or "").lower()
+    if not ckan or not tapis:
+        raise ValueError("toolkit host allowlist is not configured (ALLOWED_HOST and TAPIS_BASE_URL are required)")
+    return frozenset([ckan, tapis])
+
+
+def toolkit_input_systems() -> frozenset[str]:
+    raw = os.environ.get("TOOLKIT_ALLOWED_SYSTEMS", OUTPUT_SYSTEM)
+    return frozenset(s.strip() for s in raw.split(",") if s.strip())
+
+
+def validate_toolkit_input(uri: Any, role: str, allowed_hosts: frozenset[str], systems: frozenset[str]) -> str:
+    """https on an allowed host, or tapis://<allowed system>/<path>. No file://, no /vsi*."""
+    if not isinstance(uri, str) or not uri.strip() or uri != uri.strip():
+        raise ValueError(f"inputs.{role} must be a non-empty string")
+    if uri.lower().lstrip().startswith("/vsi"):
+        raise ValueError(f"inputs.{role}: /vsi paths are not allowed")
+    parsed = urlparse(uri)
+    if parsed.scheme == "tapis":
+        if parsed.netloc not in systems:
+            raise ValueError(f"inputs.{role}: tapis system {parsed.netloc!r} is not allowed")
+        if not parsed.path.strip("/"):
+            raise ValueError(f"inputs.{role}: tapis uri must include a path")
+        reject_traversal(parsed.path, f"inputs.{role} path")
+        return uri
+    if parsed.scheme != "https":
+        raise ValueError(f"inputs.{role} must use https or tapis (got {parsed.scheme!r})")
+    if "@" in parsed.netloc or parsed.username or parsed.password:
+        raise ValueError(f"inputs.{role} must not contain credentials")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"inputs.{role} has an invalid port") from exc
+    if port not in (None, 443):
+        raise ValueError(f"inputs.{role} must use the default https port")
+    if (parsed.hostname or "").lower() not in allowed_hosts:
+        raise ValueError(f"inputs.{role}: host is not permitted")
+    reject_traversal(parsed.path, f"inputs.{role} path")
+    return uri
+
+
+def jwt_username(token: Any) -> str:
+    """Read the ``tapis/username`` claim from a JWT payload WITHOUT verifying it."""
+    if not isinstance(token, str) or token.count(".") != 2:
+        raise ValueError("read_token is not a JWT")
+    payload = token.split(".")[1]
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except Exception as exc:  # noqa: BLE001 - never echo token-derived text
+        raise ValueError("read_token payload cannot be decoded") from exc
+    name = claims.get("tapis/username") if isinstance(claims, dict) else None
+    if not isinstance(name, str) or not _USERNAME_RE.match(name) or ".." in name:
+        raise ValueError("read_token has no usable tapis/username claim")
+    return name
+
+
+def validate_output_spec(output: Any, username: str) -> dict[str, str]:
+    """Validate message ``output``: {location, format}. Returns system, dir path, format.
+
+    The path must be /<scratch|work>/<digits>/<username>/dynamo-runs/<run id>/<step>/ on ls6,
+    with <username> equal to the token's username claim.
+    """
+    if not isinstance(output, dict):
+        raise ValueError("output must be an object")
+    fmt = output.get("format", "parquet")
+    if fmt not in _TOOLKIT_FORMATS:
+        raise ValueError(f"output.format must be one of {list(_TOOLKIT_FORMATS)}")
+    location = output.get("location")
+    if not isinstance(location, str):
+        raise ValueError("output.location must be a string")
+    parsed = urlparse(location)
+    if parsed.scheme != "tapis" or parsed.netloc != OUTPUT_SYSTEM or parsed.query or parsed.fragment:
+        raise ValueError(f"output.location must be tapis://{OUTPUT_SYSTEM}/<path>")
+    reject_traversal(location, "output.location")
+    path = parsed.path if parsed.path.endswith("/") else parsed.path + "/"
+    pattern = re.compile(
+        r"^/(?:scratch|work)/\d+/" + re.escape(username) + r"/dynamo-runs/"
+        + _SEGMENT_RE + "/" + _SEGMENT_RE + "/$")
+    if not pattern.match(path):
+        raise ValueError("output.location is not a permitted run folder for this user")
+    return {"system": OUTPUT_SYSTEM, "dir": path, "format": fmt}
