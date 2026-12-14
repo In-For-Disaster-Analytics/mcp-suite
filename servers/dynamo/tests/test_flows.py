@@ -96,6 +96,24 @@ def test_create_posts_to_the_model_catalog_api_and_returns_the_ids(wt, rsps):
     assert body["software"] == {"label": "Semantic Sensemaking"}
 
 
+def test_create_sends_keyword_lists_as_the_one_string_the_catalog_stores(wt, rsps):
+    # The catalog's keywords column is one text value; it refuses an array
+    # ("parsing Text failed, expected String, but encountered Array").
+    rsps.post(f"{API}/flows", status=201, json={"configuration_id": "cfg"})
+    create(wt, dry_run=False, confirm=True,
+           software={"label": "Debris", "keywords": ["wildfire", " debris ", ""]},
+           configuration={**CONFIGURATION, "keywords": ["recovery", "housing"]})
+    body = sent(rsps)
+    assert body["software"]["keywords"] == "wildfire, debris"
+    assert body["configuration"]["keywords"] == "recovery, housing"
+
+
+def test_create_leaves_keywords_given_as_a_string_as_they_are(wt):
+    out = create(wt, software={"label": "Debris", "keywords": "wildfire, debris"})
+    assert out["body"]["software"]["keywords"] == "wildfire, debris"
+    assert out["body"]["configuration"] == CONFIGURATION
+
+
 def test_create_passes_on_why_the_flow_does_not_fit(wt, rsps):
     rsps.post(f"{API}/flows", status=422, json={
         "code": "FLOW_DOES_NOT_CHECK_OUT", "problems": [{"code": "FLOW_INPUT_UNWIRED", "step": 2}]})

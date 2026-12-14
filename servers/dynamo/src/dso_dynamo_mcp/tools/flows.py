@@ -90,6 +90,15 @@ def _step_errors(steps: Any) -> list[str]:
     return errors
 
 
+def _keywords_as_text(record: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The record with a keywords list joined into one comma-separated string: the catalog's
+    keywords column is one text value and refuses an array (as in the author tools)."""
+    if not isinstance(record, dict) or not isinstance(record.get("keywords"), list):
+        return record
+    words = [str(word).strip() for word in record["keywords"] if str(word).strip()]
+    return {**record, "keywords": ", ".join(words)}
+
+
 def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
     @mcp.tool()
     def list_etl_flows(tapis_token: str | None = None) -> Any:
@@ -247,6 +256,8 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
 
         software:      the flow family. {"id": ...} adds to an existing one; {"label": ...,
                        "description"?, "keywords"?, "license"?, "website"?} creates it.
+                       keywords (here and in configuration) may be a list or one comma-joined
+                       string; the catalog stores one string.
         version:       the pinned code version. {"id": ...} adds to an existing one;
                        {"label": ..., "version_id"?, "source_code"?} creates it.
         configuration: the flow itself. {"label": ..., "description"?, "keywords"?, "id"?}.
@@ -269,8 +280,9 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
             errors.append("configuration.label is required")
         if errors:
             return {"error": "validation_failed", "valid": False, "errors": errors}
-        body = {"software": software, "version": version, "configuration": configuration,
-                "inputs": inputs, "steps": steps, "outputs": outputs, "thread_bindings": thread_bindings}
+        body = {"software": _keywords_as_text(software), "version": version,
+                "configuration": _keywords_as_text(configuration), "inputs": inputs, "steps": steps,
+                "outputs": outputs, "thread_bindings": thread_bindings}
         body = {key: value for key, value in body.items() if value is not None}
         label = str(configuration.get("label"))
         if dry_run:
