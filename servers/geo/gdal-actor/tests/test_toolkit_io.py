@@ -204,6 +204,25 @@ class TestTransport:
         loaded = tio.read_input(ctx, f"https://{CKAN}/b.parquet", "vector", None)
         assert loaded.rows_read == 100
 
+    def test_a_tapis_input_is_downloaded_whole_never_read_in_ranges(self, tmp_path):
+        # Tapis Files answers any Range header with HTTP 500; the read must not send one.
+        path = tmp_path / "b.parquet"
+        write_geoparquet(grid_blocks(), path)
+
+        class TapisFiles(FakeOpener):
+            def open(self, req, timeout=None):
+                if req.get_header("Range"):
+                    raise urllib.error.HTTPError(req.full_url, 500, "Internal Server Error", {}, None)
+                return super().open(req, timeout)
+
+        opener = TapisFiles(path.read_bytes())
+        t = transport(opener)
+        ctx = tio.Context(TOKEN, t.caps, t, str(tmp_path))
+        loaded = tio.read_input(ctx, "tapis://ls6/scratch/06659/alice/b.parquet", "vector", None)
+        assert loaded.rows_read == 100
+        assert opener.requests and not any(r.get_header("Range") for r in opener.requests)
+        assert all("/v3/files/content/ls6/" in r.full_url for r in opener.requests)
+
     def test_unsupported_extension_refused(self, tmp_path):
         ctx = tio.Context(TOKEN, dict(DEFAULT_CAPS), None, str(tmp_path))
         with pytest.raises(ToolkitError) as e:
