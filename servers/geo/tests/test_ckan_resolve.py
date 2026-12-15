@@ -18,6 +18,7 @@ import pytest
 import responses as resp_lib
 
 from dso_geo_mcp.ckan_resolve import (
+    ckan_resource_id,
     CKANResolveError,
     resolve_dataset_raster_urls,
     resolve_resource_url,
@@ -75,6 +76,27 @@ class TestResolveResourceUrl:
         url, pkg_id = resolve_resource_url(RESOURCE_ID)
         assert url == DOWNLOAD_URL
         assert pkg_id == PACKAGE_ID
+
+    @resp_lib.activate
+    def test_a_dynamo_data_object_id_is_read_as_its_ckan_resource(self):
+        # DYNAMO tools name CKAN data "ckan-<resource uuid>"; an agent passes that id on unchanged.
+        uuid = "2115e883-b61f-46e8-9cd6-e1cf0d7d0cd7"
+        resp_lib.add(
+            resp_lib.GET,
+            f"{CKAN_URL}/api/3/action/resource_show",
+            json=RESOURCE_SHOW_RESPONSE,
+            status=200,
+        )
+        url, _ = resolve_resource_url(f"ckan-{uuid}")
+        assert url == DOWNLOAD_URL
+        assert f"id={uuid}" in resp_lib.calls[0].request.url
+
+    def test_only_a_ckan_prefix_on_a_uuid_is_dropped(self):
+        uuid = "2115e883-b61f-46e8-9cd6-e1cf0d7d0cd7"
+        assert ckan_resource_id(f"ckan-{uuid}") == uuid
+        assert ckan_resource_id(uuid) == uuid
+        assert ckan_resource_id("ckan-not-a-uuid") == "ckan-not-a-uuid"
+        assert ckan_resource_id(RESOURCE_ID) == RESOURCE_ID
 
     @resp_lib.activate
     def test_raises_on_http_error(self):

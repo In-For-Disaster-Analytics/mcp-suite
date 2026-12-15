@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import re
 from typing import Any
 from urllib.parse import urlparse
 
@@ -149,13 +150,25 @@ def _validate_url_ssrf(url: str, allowed_host: str) -> None:
         )
 
 
+# DYNAMO names a data object that came from CKAN "ckan-<resource uuid>" (find_datasets, list_data_objects,
+# propose_for_flow). An agent passes that id on as it got it; CKAN knows only the uuid.
+_DATA_OBJECT_ID = re.compile(r"^ckan-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$", re.IGNORECASE)
+
+
+def ckan_resource_id(resource_id: str) -> str:
+    """The CKAN resource uuid for ``resource_id``: a DYNAMO data object id ``ckan-<uuid>`` becomes ``<uuid>``;
+    anything else is returned unchanged."""
+    match = _DATA_OBJECT_ID.match(resource_id.strip())
+    return match.group(1) if match else resource_id
+
+
 def resolve_resource_url(resource_id: str) -> tuple[str, str]:
     """Resolve a CKAN resource ID to its download URL and dataset (package) ID.
 
     Parameters
     ----------
     resource_id:
-        CKAN resource UUID (e.g. ``"abc123def456"``).
+        CKAN resource UUID (e.g. ``"abc123def456"``), or a DYNAMO data object id ``ckan-<uuid>``.
 
     Returns
     -------
@@ -170,6 +183,7 @@ def resolve_resource_url(resource_id: str) -> tuple[str, str]:
     ValueError
         If the resolved URL fails SSRF validation.
     """
+    resource_id = ckan_resource_id(resource_id)
     result = _ckan_api_get("resource_show", {"id": resource_id}, settings.ckan_url)
 
     download_url: str = result.get("url") or result.get("download_url") or ""
