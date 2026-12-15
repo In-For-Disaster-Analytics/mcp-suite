@@ -36,6 +36,58 @@ def _short_name(name: str) -> str:
     return text
 
 
+LINKED_SHOWN = 5  # linked models / variables / evidence entries shown per search result
+_LINKED = ("models", "standard_variables")
+
+
+def _compact(answer: Any) -> Any:
+    """Shorten a semantic-search answer without hiding anything.
+
+    The search service lists each result's linked models (or standard variables)
+    and then repeats every one of them, with its categories and regions, under
+    ``evidence``, and repeats the same ranking note on every result. One variable
+    used by many models can fill most of an answer. Here an ``evidence`` entry
+    that repeats another field of its result is dropped, each linked list and
+    the remaining evidence keep their first ``LINKED_SHOWN`` entries with the
+    full count in ``<field>_total``, and a ranking note shared by all results is
+    given once at the top.
+    """
+    if not isinstance(answer, dict) or not isinstance(answer.get("results"), list):
+        return answer
+    results = [r for r in answer["results"] if isinstance(r, dict)]
+    if len(results) != len(answer["results"]):
+        return answer
+    out = dict(answer)
+    notes = {r.get("ranking_source") for r in results}
+    shared_note = len(notes) == 1 and None not in notes
+    if shared_note:
+        out["ranking_source"] = notes.pop()
+    items = []
+    for result in results:
+        item = {k: v for k, v in result.items() if not (shared_note and k == "ranking_source")}
+        named: set[Any] = set()
+        for key in (*_LINKED, "categories", "regions"):
+            for entry in item.get(key) or []:
+                named.add(entry.get("id") if isinstance(entry, dict) else entry)
+        for key in _LINKED:
+            if isinstance(item.get(key), list) and len(item[key]) > LINKED_SHOWN:
+                item[f"{key}_total"] = len(item[key])
+                item[key] = item[key][:LINKED_SHOWN]
+        evidence = item.get("evidence")
+        if isinstance(evidence, list):
+            rest = [e for e in evidence if not (isinstance(e, dict) and e.get("id") in named)]
+            if len(rest) > LINKED_SHOWN:
+                item["evidence_total"] = len(rest)
+                rest = rest[:LINKED_SHOWN]
+            if rest:
+                item["evidence"] = rest
+            else:
+                item.pop("evidence")
+        items.append(item)
+    out["results"] = items
+    return out
+
+
 def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
     def _search(
         target: str,
@@ -57,7 +109,7 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
             "output_variable_id": output_variable_id or None,
             "role": role,
         }
-        return run(lambda: bound(client.get("semantic", "/search", params=params), settings))
+        return run(lambda: bound(_compact(client.get("semantic", "/search", params=params)), settings))
 
     @mcp.tool()
     def search_models(
@@ -75,6 +127,8 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
         query: models usable in a region/category, that take (role=input) or
         produce (role=output) a standard variable, or that output a given variable.
         Each result is a model configuration; pass its id to get_model_configuration.
+        A result shows up to 5 linked standard variables; ``standard_variables_total``
+        gives the full count, and get_model_configuration lists them all.
         """
         return _search("model_configuration", query, limit, region_id, category_id,
                        variable_id, output_variable_id, role)
@@ -89,7 +143,12 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
         output_variable_id: list[str] | None = None,
         role: Literal["input", "output"] | None = None,
     ) -> Any:
-        """Semantic search for standard variables (SVOs) known to the catalog."""
+        """Semantic search for standard variables (SVOs) known to the catalog.
+
+        A result shows up to 5 linked models; ``models_total`` gives the full count.
+        For all models that take or produce a variable, call search_models with
+        ``variable_id=[<its id>]`` and ``role``.
+        """
         return _search("svo", query, limit, region_id, category_id,
                        variable_id, output_variable_id, role)
 
