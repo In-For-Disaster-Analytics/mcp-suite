@@ -69,3 +69,41 @@ def test_large_results_are_bounded(rsps):
     rsps.get(f"{EM}/adapter/data-objects", json=[{"label": "x" * 50}] * 20)
     out = t["list_data_objects"]()
     assert out["truncated"] is True and out["total_chars"] > 100
+
+
+def test_search_answers_drop_repeated_evidence_and_show_five_linked_entries(tools, rsps):
+    models = [{"id": f"m{i}", "label": f"Model {i}", "role": "input"} for i in range(8)]
+    rsps.get(f"{SEM}/search", json={"target": "svo", "results": [
+        {"id": "v1", "label": "v1", "ranking_source": "embedding", "models": models,
+         "evidence": [{"source": "model_configuration", "id": m["id"], "label": m["label"], "relation": "input"}
+                      for m in models] + [{"source": "category", "id": f"c{i}", "label": f"C{i}", "relation": "category"}
+                                          for i in range(7)]},
+        {"id": "v2", "label": "v2", "ranking_source": "embedding", "models": models[:1],
+         "evidence": [{"source": "model_configuration", "id": "m0", "label": "Model 0", "relation": "input"}]},
+    ]})
+    out = tools["search_standard_variables"]("loss")
+    first, second = out["results"]
+    assert out["ranking_source"] == "embedding" and "ranking_source" not in first
+    assert [m["id"] for m in first["models"]] == ["m0", "m1", "m2", "m3", "m4"] and first["models_total"] == 8
+    # Evidence repeating a linked model goes; other evidence keeps five, with its count.
+    assert [e["id"] for e in first["evidence"]] == ["c0", "c1", "c2", "c3", "c4"] and first["evidence_total"] == 7
+    assert "evidence" not in second and "models_total" not in second
+
+
+def test_model_search_drops_evidence_repeating_categories_and_regions(tools, rsps):
+    rsps.get(f"{SEM}/search", json={"results": [
+        {"id": "m1", "ranking_source": "a", "categories": ["Hydrology"], "regions": [{"id": "Texas"}],
+         "standard_variables": [{"id": "s1", "role": "output"}],
+         "evidence": [{"id": "Hydrology", "source": "category"}, {"id": "Texas", "source": "region"},
+                      {"id": "s1", "source": "standard_variable"}, {"id": "other", "source": "region"}]},
+        {"id": "m2", "ranking_source": "b"},
+    ]})
+    out = tools["search_models"]("drawdown")
+    first, second = out["results"]
+    assert first["evidence"] == [{"id": "other", "source": "region"}]
+    assert "ranking_source" not in out and first["ranking_source"] == "a" and second["ranking_source"] == "b"
+
+
+def test_search_errors_and_unexpected_answers_pass_through(tools, rsps):
+    rsps.get(f"{SEM}/search", json={"results": "not a list"})
+    assert tools["search_models"]("x") == {"results": "not a list"}
