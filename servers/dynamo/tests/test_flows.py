@@ -207,6 +207,42 @@ def test_plan_stores_the_plan_and_shows_what_the_flows_author_chose(wt, rsps):
     assert sent(rsps) == {"flow_id": "cfg", "inputs": {"cfg_input_1": "do-1"}}
 
 
+FILES = {"cfg_input_1": {"label": "Meeting transcripts", "resources": [
+    {"name": "a.json", "url": "https://portal.example/dataset/d1/resource/a"},
+    {"name": "b.json", "url": "https://portal.example/dataset/d1/resource/b"}]}}
+
+
+def test_plan_sends_the_files_of_a_collection_input_and_the_dataset_they_come_from(wt, rsps):
+    out = wt["create_flow_plan"]("cfg", collections=FILES, collection_datasets={"cfg_input_1": "d1"})
+    assert out["body"] == {"flow_id": "cfg", "inputs": {}, "collections": FILES,
+                           "collection_datasets": {"cfg_input_1": "d1"}}
+    assert len(rsps.calls) == 0
+    rsps.post(f"{EM}/adapter/plans/flow", json=PLAN)
+    out = wt["create_flow_plan"]("cfg", collections=FILES, dry_run=False, confirm=True)
+    assert out["plan_id"] == "plan-1"
+    assert sent(rsps) == {"flow_id": "cfg", "inputs": {}, "collections": FILES}
+
+
+def test_plan_refuses_malformed_collections_before_anything_is_sent(wt, rsps):
+    one = FILES["cfg_input_1"]
+    for collections, inputs, datasets, word in (
+        ([FILES], None, None, "collections is an object"),
+        ({"cfg_input_1": {**one, "extra": 1}}, None, None, "label and resources only"),
+        ({"cfg_input_1": {"label": "x", "resources": []}}, None, None, "at least one file"),
+        ({"cfg_input_1": {"label": "x" * 201, "resources": one["resources"]}}, None, None, "at most 200"),
+        ({"cfg_input_1": {"label": "x", "resources": [{"name": "a", "url": ""}]}}, None, None, "resources[0]"),
+        ({"cfg_input_1": {"label": "x", "resources": [{"name": "a", "url": "u", "token": "t"}]}}, None, None,
+         "resources[0]"),
+        (FILES, {"cfg_input_1": "do-1"}, None, "not both"),
+        (FILES, None, {"other_input": "d1"}, "collections does not"),
+        (FILES, None, {"cfg_input_1": 7}, "collection_datasets is an object"),
+    ):
+        out = wt["create_flow_plan"]("cfg", inputs=inputs, collections=collections, collection_datasets=datasets,
+                                     dry_run=False, confirm=True)
+        assert out["error"] == "validation_failed" and word in " ".join(out["errors"]), (word, out)
+    assert len(rsps.calls) == 0
+
+
 def test_plan_passes_a_refusal_through(wt, rsps):
     rsps.post(f"{EM}/adapter/plans/flow", status=422, json={"detail": {"code": "FLOW_INPUT_NOT_BOUND", "inputs": ["cfg_input_1"]}})
     out = wt["create_flow_plan"]("cfg", dry_run=False, confirm=True)

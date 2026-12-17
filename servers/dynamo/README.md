@@ -118,7 +118,10 @@ converter pieces to run first. Then check it:
 3. **Register it.** `create_etl_flow` writes the family, the version, the configuration and its steps
    in one request. A flow is public like any model, and so are its steps and settings: never put a
    credential in a setting.
-4. **Plan it.** `create_flow_plan` with a data object for each input the flow reads.
+4. **Plan it.** `create_flow_plan` with a data object for each input the flow reads. An input the flow
+   marks as taking a collection takes a list of files instead (`collections`: a label and each file's
+   name and address), with the catalog dataset they were chosen from (`collection_datasets`) where the
+   adapter holds collections to a dataset.
 5. **Run it.** `submit_etl_workflow`. The pieces run with the runner's token and the flow's author
    chose its settings, so the adapter refuses the run until the runner passes
    `accept_flow_settings=true` or their own values. `create_flow_plan` returns those settings under
