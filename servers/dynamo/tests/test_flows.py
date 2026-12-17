@@ -136,6 +136,23 @@ def test_list_marks_a_flow_whose_piece_was_deleted(wt, rsps):
     assert "where: {flow: {}}" in sent(rsps)["query"]
 
 
+def test_list_leaves_retired_flows_out_unless_asked(wt, rsps):
+    old = {**flow_row(), "id": "old", "valid_until": "2026-12-09", "replaced_by": "cfg"}
+    later = {**flow_row(), "id": "later", "valid_until": "2999-01-01"}
+    odd = {**flow_row(), "id": "odd", "valid_until": "someday"}
+    for _ in range(2):
+        rsps.post(GRAPHQL, json={"data": {"modelcatalog_configuration": [
+            flow_row(), dict(old), dict(later), dict(odd)]}})
+    out = wt["list_etl_flows"]()
+    assert [f["id"] for f in out["flows"]] == ["cfg", "later", "odd"]
+    assert (out["count"], out["retired_left_out"]) == (3, 1)
+    assert "valid_until replaced_by" in sent(rsps)["query"]
+    every = wt["list_etl_flows"](include_retired=True)
+    assert (every["count"], every["retired_left_out"]) == (4, 0)
+    retired = [f for f in every["flows"] if f["retired"]]
+    assert [(f["id"], f["replaced_by"]) for f in retired] == [("old", "cfg")]
+
+
 def test_delete_dry_run_looks_the_flow_up_and_deletes_nothing(wt, rsps):
     rsps.post(GRAPHQL, json={"data": {"modelcatalog_configuration_by_pk": flow_row()}})
     out = wt["delete_etl_flow"]("cfg")

@@ -29,14 +29,14 @@ from typing import Any
 from .. import audit
 from ..client import DynamoAPIError, DynamoClient
 from ..config import Settings
-from ._common import backend_error, bound, run, run_parameters, write_gate
+from ._common import backend_error, bound, is_retired, run, run_parameters, write_gate
 
 MAX_STEPS = 24
 
 LIST_FLOWS = """
 query ListFlows {
   modelcatalog_configuration(where: {flow: {}}, order_by: {label: asc}) {
-    id label description owner_username
+    id label description owner_username valid_until replaced_by
     software_version { id label software { id label } }
     inputs { is_optional input { id label has_format } }
     parameters { parameter { id label has_default_value } }
@@ -101,8 +101,14 @@ def _keywords_as_text(record: dict[str, Any] | None) -> dict[str, Any] | None:
 
 def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
     @mcp.tool()
-    def list_etl_flows(tapis_token: str | None = None) -> Any:
+    def list_etl_flows(include_retired: bool = False, tapis_token: str | None = None) -> Any:
         """The flows in the catalog: model configurations that run a graph of ETL pieces.
+
+        A flow is never changed in place: a new version is registered and the old one is
+        retired (its `valid_until` date has passed), usually naming its successor in
+        `replaced_by`. Retired flows are left out, and `retired_left_out` says how many;
+        include_retired=true lists them too, each with `retired` true. A retired flow can
+        still be looked up by id and planned, for a run or a thread that already uses it.
 
         Each comes back with its family and version, its inputs (whose `id` is what
         create_flow_plan binds a data object to), its settings with their defaults, and its
@@ -115,7 +121,10 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
             for row in rows:
                 steps = (row.get("flow") or {}).get("steps") or []
                 row["unavailable"] = any(not step.get("etl_process_id") for step in steps)
-            return bound({"flows": rows, "count": len(rows)}, settings, tapis_token)
+                row["retired"] = is_retired(row.get("valid_until"))
+            kept = rows if include_retired else [row for row in rows if not row["retired"]]
+            return bound({"flows": kept, "count": len(kept), "retired_left_out": len(rows) - len(kept)},
+                         settings, tapis_token)
         return run(go)
 
     @mcp.tool()

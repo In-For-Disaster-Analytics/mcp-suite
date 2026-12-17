@@ -812,8 +812,10 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
         """Delete a catalog ETL piece the caller owns. This cannot be undone.
 
         Only the piece's owner can delete it (the catalog enforces this with the caller's
-        token); its contracts are deleted with it. Use it to retire a superseded version, so
+        token); its contracts are deleted with it. Use it to remove a superseded version, so
         the planner does not choose between two pieces with the same inputs and outputs.
+        (Deleting is not retiring: a flow or model is retired by its `valid_until` date and
+        stays in the catalog. Pieces have no such date.)
 
         dry_run=true (default) looks the piece up and reports what would be deleted, sending
         no write. dry_run=false + confirm=true deletes (and needs the server catalog-write flag).

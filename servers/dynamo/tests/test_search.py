@@ -3,7 +3,10 @@ from __future__ import annotations
 import json
 from urllib.parse import parse_qs, urlparse
 
+import pytest
 from conftest import API, EM, SEM, TOKEN
+
+from dso_dynamo_mcp.tools._common import is_retired
 
 
 def test_search_models_maps_to_semantic_search(tools, rsps):
@@ -13,6 +16,36 @@ def test_search_models_maps_to_semantic_search(tools, rsps):
     assert q["target"] == ["model_configuration"] and q["q"] == ["rainfall"]
     assert q["limit"] == ["5"] and q["variable_id"] == ["v1"] and q["role"] == ["input"]
     assert out["results"][0]["id"] == "m1"
+
+
+def test_search_asks_for_retired_configurations_only_when_told_to(tools, rsps):
+    for _ in range(3):
+        rsps.get(f"{SEM}/search", json={"results": [
+            {"id": "old", "retired": True, "valid_until": "2026-12-09", "replaced_by": "new"}]})
+    tools["search_models"]("themes")
+    assert "include_retired" not in parse_qs(urlparse(rsps.calls[0].request.url).query)
+    out = tools["search_models"]("themes", include_retired=True)
+    assert parse_qs(urlparse(rsps.calls[1].request.url).query)["include_retired"] == ["true"]
+    assert (out["results"][0]["retired"], out["results"][0]["replaced_by"]) == (True, "new")
+    tools["search_standard_variables"]("themes", include_retired=True)
+    assert parse_qs(urlparse(rsps.calls[2].request.url).query)["include_retired"] == ["true"]
+
+
+def test_list_models_asks_for_retired_configurations_only_when_told_to(tools, rsps):
+    for _ in range(2):
+        rsps.get(f"{API}/modelconfigurations", json=[])
+    tools["list_models"]()
+    assert "include_retired" not in parse_qs(urlparse(rsps.calls[0].request.url).query)
+    tools["list_models"](include_retired=True)
+    assert parse_qs(urlparse(rsps.calls[1].request.url).query)["include_retired"] == ["true"]
+
+
+@pytest.mark.parametrize("valid_until, retired", [
+    (None, False), ("", False), ("someday", False), (" 2026-12-09", False),
+    ("2999-01-01", False), ("2026-12-16", False),
+    ("2026-12-15", True), ("2026-12-09T00:00:00Z", True)])
+def test_a_configuration_is_retired_from_the_day_after_its_valid_until_date(valid_until, retired):
+    assert is_retired(valid_until, today="2026-12-16") is retired
 
 
 def test_search_standard_variables_uses_svo_target(tools, rsps):

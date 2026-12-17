@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .. import audit
@@ -90,6 +92,21 @@ def write_gate(
             ),
         }
     return None
+
+
+_DATE_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def is_retired(valid_until: Any, today: str | None = None) -> bool:
+    """Whether the catalog has retired a configuration (a model or a flow).
+
+    A configuration is retired by setting ``valid_until`` to a date; it is retired from the
+    day after (UTC). A blank value, or one that does not start with a date, is not retired:
+    bad data never hides an entry. The same rule as the catalog page and its services.
+    """
+    value = str(valid_until or "")  # as stored: the catalog's own filters do not trim
+    today = today or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return bool(_DATE_PREFIX.match(value)) and value[:10] < today
 
 
 def run_parameters(plan_json: Any) -> dict[str, Any]:

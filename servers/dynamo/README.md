@@ -127,6 +127,17 @@ converter pieces to run first. Then check it:
 A piece that runs as a Tapis app can be a step: its outputs are found in the job's archive by the
 file name the piece declared.
 
+**Retired flows and models.** A flow or model is never changed in place: a new version is
+registered and the old one is retired by its `valid_until` date, usually naming its
+successor in `replaced_by`. `list_etl_flows`, `search_models`, `search_standard_variables`
+(for the models it links) and `list_models` leave retired ones out; pass
+`include_retired=true` to see them. `list_etl_flows` says how many it left out
+(`retired_left_out`). `get_model_configuration` always answers for an id and returns
+`validUntil` and `replacedBy`; a retired flow can still be planned, and the plan answer
+says `retired` and `replaced_by`. The search and catalog-list halves need a DYNAMO
+deployment that has the same change; against an older one those two still return retired
+entries. Pieces have no retired date: `delete_etl_function_piece` removes one for good.
+
 ### What a run needs: run parameters and framing
 
 `create_adapter_plan` returns a stored plan with `run_parameters`, sorted by who supplies each one:
