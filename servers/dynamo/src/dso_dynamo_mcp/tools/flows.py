@@ -64,6 +64,44 @@ mutation DeleteFlow($id: String!) {
 """
 
 
+def _collection_errors(collections: Any, inputs: Any, datasets: Any) -> list[str]:
+    """What is wrong with the files given for a flow's collection inputs, before anything is sent.
+    The adapter checks them again, and checks what only it knows: the flow's own inputs, how
+    many files it allows, and the dataset they must come from."""
+    errors: list[str] = []
+    if collections is None and datasets is None:
+        return errors
+    if collections is not None and not isinstance(collections, dict):
+        return ["collections is an object: {<flow input id>: {label, resources}}"]
+    for input_id, one in (collections or {}).items():
+        where = f"collections[{input_id!r}]"
+        if input_id in (inputs or {}):
+            errors.append(f"{where}: an input is given in inputs or in collections, not both")
+        if not isinstance(one, dict) or set(one) - {"label", "resources"}:
+            errors.append(f"{where}: an object with label and resources only")
+            continue
+        if not isinstance(one.get("label"), str) or len(one["label"]) > 200:
+            errors.append(f"{where}.label: text, at most 200 characters")
+        resources = one.get("resources")
+        if not isinstance(resources, list) or not resources:
+            errors.append(f"{where}.resources: a list of at least one file")
+            continue
+        for n, resource in enumerate(resources):
+            ok = (isinstance(resource, dict) and set(resource) == {"name", "url"}
+                  and isinstance(resource["name"], str) and len(resource["name"]) <= 255
+                  and isinstance(resource["url"], str) and 0 < len(resource["url"]) <= 2000)
+            if not ok:
+                errors.append(f"{where}.resources[{n}]: an object with name (at most 255 characters) "
+                              "and url (at most 2000) only")
+                break
+    if datasets is not None:
+        if not isinstance(datasets, dict) or not all(isinstance(v, str) and v for v in datasets.values()):
+            errors.append("collection_datasets is an object: {<flow input id>: <dataset id or name>}")
+        elif set(datasets) - set(collections or {}):
+            errors.append("collection_datasets names an input that collections does not")
+    return errors
+
+
 def _step_errors(steps: Any) -> list[str]:
     """What is wrong with a list of steps before anything is sent."""
     errors: list[str] = []
@@ -378,12 +416,23 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
         dry_run: bool = True,
         confirm: bool = False,
         tapis_token: str | None = None,
+        collections: dict[str, dict[str, Any]] | None = None,
+        collection_datasets: dict[str, str] | None = None,
     ) -> Any:
         """STORE a plan for a flow, with a data object for each input the flow reads.
 
         flow_id: the flow's configuration id (see list_etl_flows).
         inputs:  {<flow input id>: <data object id>}. The input ids are the `id` of each
                  entry under `inputs` in list_etl_flows. A flow with no dataset input takes {}.
+        collections: for an input the flow marks as taking a collection (its
+                 `thread_bindings.collections` in list_etl_flows): the files it reads, as
+                 {<flow input id>: {"label": <what they are>, "resources": [{"name": <file
+                 name>, "url": <https address>}, ...]}}, in the order given. Such an input
+                 is not also given in `inputs`.
+        collection_datasets: {<flow input id>: <catalog dataset id or name>}, the dataset
+                 each collection's files were chosen from. Where the adapter holds
+                 collections to a dataset, every file must be one of that dataset's
+                 resources (FLOW_COLLECTION_DATASET_REQUIRED, FLOW_COLLECTION_NOT_IN_DATASET).
 
         The graph comes from the flow; nothing is searched for. Refusals: FLOW_NOT_FOUND,
         FLOW_INPUT_NOT_BOUND, FLOW_DOES_NOT_CHECK_OUT (with `problems`, for example a piece
@@ -400,7 +449,14 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
         dry_run=true (default) only echoes the request.
         Through the EM's adapter forward (EM POST /v1/plans plans a flow only for a thread).
         """
+        errors = _collection_errors(collections, inputs, collection_datasets)
+        if errors:
+            return {"error": "validation_failed", "valid": False, "errors": errors}
         body: dict[str, Any] = {"flow_id": flow_id, "inputs": inputs or {}}
+        if collections:
+            body["collections"] = collections
+        if collection_datasets:
+            body["collection_datasets"] = collection_datasets
         if allow_unapproved_piece_ids:
             body["allow_unapproved_piece_ids"] = allow_unapproved_piece_ids
         if dry_run:
