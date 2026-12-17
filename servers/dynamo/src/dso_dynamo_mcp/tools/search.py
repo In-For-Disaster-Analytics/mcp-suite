@@ -98,6 +98,7 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
         variable_id: list[str] | None,
         output_variable_id: list[str] | None,
         role: str | None,
+        include_retired: bool = False,
     ) -> Any:
         params = {
             "q": query,
@@ -108,6 +109,8 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
             "variable_id": variable_id or None,
             "output_variable_id": output_variable_id or None,
             "role": role,
+            # Sent only when asked for, so an older search service is not given an option it lacks.
+            "include_retired": "true" if include_retired else None,
         }
         return run(lambda: bound(_compact(client.get("semantic", "/search", params=params)), settings))
 
@@ -120,6 +123,7 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
         variable_id: list[str] | None = None,
         output_variable_id: list[str] | None = None,
         role: Literal["input", "output"] | None = None,
+        include_retired: bool = False,
     ) -> Any:
         """Semantic search for DYNAMO model configurations.
 
@@ -129,9 +133,13 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
         Each result is a model configuration; pass its id to get_model_configuration.
         A result shows up to 5 linked standard variables; ``standard_variables_total``
         gives the full count, and get_model_configuration lists them all.
+
+        Retired configurations (an older version of a model or flow whose `valid_until`
+        date has passed) are left out. include_retired=true searches them too; each result
+        then says `retired` and, when its owner named one, the `replaced_by` successor.
         """
         return _search("model_configuration", query, limit, region_id, category_id,
-                       variable_id, output_variable_id, role)
+                       variable_id, output_variable_id, role, include_retired)
 
     @mcp.tool()
     def search_standard_variables(
@@ -142,29 +150,36 @@ def register(mcp: Any, client: DynamoClient, settings: Settings) -> None:
         variable_id: list[str] | None = None,
         output_variable_id: list[str] | None = None,
         role: Literal["input", "output"] | None = None,
+        include_retired: bool = False,
     ) -> Any:
         """Semantic search for standard variables (SVOs) known to the catalog.
 
         A result shows up to 5 linked models; ``models_total`` gives the full count.
         For all models that take or produce a variable, call search_models with
-        ``variable_id=[<its id>]`` and ``role``.
+        ``variable_id=[<its id>]`` and ``role``. Retired models are not listed as linked
+        models unless include_retired=true.
         """
         return _search("svo", query, limit, region_id, category_id,
-                       variable_id, output_variable_id, role)
+                       variable_id, output_variable_id, role, include_retired)
 
     @mcp.tool()
     def list_models(
         label: str | None = None,
         page: int = 1,
         per_page: int = 50,
+        include_retired: bool = False,
         tapis_token: str | None = None,
     ) -> Any:
         """List model configurations from the catalog (optionally filtered by label).
 
+        Retired configurations (their `validUntil` date has passed) are left out unless
+        include_retired=true. get_model_configuration always answers for one by id.
+
         tapis_token: Tapis JWT (falls back to DYNAMO_TAPIS_TOKEN); catalog reads are
         served without one, a token is only sent when available.
         """
-        params = {"label": label, "page": page, "per_page": min(max(per_page, 1), 200)}
+        params = {"label": label, "page": page, "per_page": min(max(per_page, 1), 200),
+                  "include_retired": "true" if include_retired else None}
         return run(lambda: bound(
             client.get("api", "/modelconfigurations", token=tapis_token, params=params),
             settings, tapis_token))
